@@ -1,0 +1,6 @@
+{
+  "name": "NetVault NOC",
+  "description": "Network device inventory, automated configuration backups, 120s health polling, and threshold alerting console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
