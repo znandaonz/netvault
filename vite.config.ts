@@ -42,3 +42,10 @@ export default defineConfig(() => {
     },
   };
 });
+export default defineConfig(() => {
+  return {
+    base: '/netvault/',
+
+    plugins: [
+      react(),
+      tailwindcss(),
