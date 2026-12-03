@@ -6,7 +6,11 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+<<<<<<< HEAD
    base: '/',
+=======
+    base: '/',
+>>>>>>> 1636102 (Fix frontend asset paths for Render)
 
     plugins: [
       react(),
@@ -44,3 +48,4 @@ export default defineConfig(() => {
     },
   };
 });
+
