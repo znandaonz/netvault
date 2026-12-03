@@ -3,6 +3,9 @@ import {
   AlertTriangle,
   Archive,
   Code2,
+  FileDiff,
+  GitPullRequest,
+  History,
   LogOut,
   Plus,
   RefreshCw,
@@ -11,10 +14,17 @@ import {
   Settings,
 } from 'lucide-react';
 import {AlertsView} from './components/AlertsView.tsx';
+import {AuditLogView} from './components/AuditLogView.tsx';
 import {AuthGate} from './components/AuthGate.tsx';
 import {BackupsOverview} from './components/BackupsOverview.tsx';
+import {
+  ChangeRequestModal,
+  type ChangeRequestModalInitial,
+} from './components/ChangeRequestModal.tsx';
+import {ChangeRequestsView} from './components/ChangeRequestsView.tsx';
 import {DeviceDetailView} from './components/DeviceDetailView.tsx';
 import {DeviceModal} from './components/DeviceModal.tsx';
+import {GoldenConfigsView} from './components/GoldenConfigsView.tsx';
 import {PythonBlueprintView} from './components/PythonBlueprintView.tsx';
 import {SettingsUsersView} from './components/SettingsUsersView.tsx';
 import {
@@ -33,7 +43,15 @@ import type {
   SystemSettings,
 } from './types/noc.ts';
 
-type NavSection = 'inventory' | 'backups' | 'alerts' | 'python' | 'settings';
+type NavSection =
+  | 'inventory'
+  | 'backups'
+  | 'drift'
+  | 'changes'
+  | 'audit'
+  | 'alerts'
+  | 'python'
+  | 'settings';
 
 export default function App() {
   const [authStatus, setAuthStatus] = useState<{
@@ -48,7 +66,7 @@ export default function App() {
 
   const [section, setSection] = useState<NavSection>('inventory');
   const [selectedDeviceId, setSelectedDeviceId] = useState<number | null>(null);
-  const [detailInitialTab, setDetailInitialTab] = useState<'telemetry' | 'backups'>('telemetry');
+  const [detailInitialTab, setDetailInitialTab] = useState<'telemetry' | 'backups' | 'drift'>('telemetry');
 
   const [devices, setDevices] = useState<DeviceSummary[]>([]);
   const [alerts, setAlerts] = useState<AlertRecord[]>([]);
@@ -65,6 +83,10 @@ export default function App() {
 
   const [deviceModalOpen, setDeviceModalOpen] = useState(false);
   const [editingDevice, setEditingDevice] = useState<DeviceSummary | null>(null);
+  const [crModalInitial, setCrModalInitial] = useState<ChangeRequestModalInitial | null>(null);
+  const [crModalOpen, setCrModalOpen] = useState(false);
+  const [crRefreshTick, setCrRefreshTick] = useState(0);
+  const [pendingCrCount, setPendingCrCount] = useState(0);
 
   const refreshAuthStatus = useCallback(async () => {
     try {
@@ -86,15 +108,19 @@ export default function App() {
     setLoadingFleet(true);
     setFleetError(null);
     try {
-      const [devRes, alertRes, settingsRes] = await Promise.all([
+      const [devRes, alertRes, settingsRes, crRes] = await Promise.all([
         apiFetch<{devices: DeviceSummary[]}>('/api/devices', {token}),
         apiFetch<{alerts: AlertRecord[]}>('/api/alerts', {token}),
         apiFetch<{settings: SystemSettings; scheduler: SchedulerStatus}>('/api/settings', {token}),
+        apiFetch<{changeRequests: Array<{status: string}>}>('/api/change-requests?status=PENDING', {
+          token,
+        }),
       ]);
       setDevices(devRes.devices);
       setAlerts(alertRes.alerts);
       setSettings(settingsRes.settings);
       setScheduler(settingsRes.scheduler);
+      setPendingCrCount(crRes.changeRequests.length);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setToken(null);
@@ -190,6 +216,8 @@ export default function App() {
   ).length;
   const totalBackups = devices.reduce((sum, d) => sum + (d.backup_count || 0), 0);
 
+  const driftedCount = devices.filter((d) => d.drift_status === 'DRIFTED').length;
+
   const breadcrumbLabel =
     selectedDeviceId !== null
       ? devices.find((d) => d.id === selectedDeviceId)?.hostname || 'Device Inspector'
@@ -197,11 +225,17 @@ export default function App() {
         ? 'Device Inventory'
         : section === 'backups'
           ? 'Config Backups'
-          : section === 'alerts'
-            ? 'Alerts & Thresholds'
-            : section === 'python'
-              ? 'Python FastAPI Stack'
-              : 'Policy & Access';
+          : section === 'drift'
+            ? 'Golden Configs & Drift'
+            : section === 'changes'
+              ? 'Change Requests'
+              : section === 'audit'
+                ? 'Audit Log'
+                : section === 'alerts'
+                  ? 'Alerts & Thresholds'
+                  : section === 'python'
+                    ? 'Python FastAPI Stack'
+                    : 'Policy & Access';
 
   return (
     <div className="min-h-screen bg-slate-50 flex text-slate-900">
@@ -257,6 +291,74 @@ export default function App() {
               </span>
               <span className="font-mono text-xs tabular-nums text-slate-500">
                 {totalBackups}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSection('drift');
+                setSelectedDeviceId(null);
+              }}
+              className={`w-full flex items-center justify-between px-3 py-2 text-sm font-medium rounded-md transition-colors cursor-pointer ${
+                section === 'drift' && selectedDeviceId === null
+                  ? 'bg-slate-100 text-slate-900'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <FileDiff className="w-4 h-4 text-slate-500" />
+                <span>Golden & Drift</span>
+              </span>
+              <span
+                className={`font-mono text-xs tabular-nums ${
+                  driftedCount > 0 ? 'text-red-600 font-semibold' : 'text-slate-500'
+                }`}
+              >
+                {driftedCount}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSection('changes');
+                setSelectedDeviceId(null);
+              }}
+              className={`w-full flex items-center justify-between px-3 py-2 text-sm font-medium rounded-md transition-colors cursor-pointer ${
+                section === 'changes' && selectedDeviceId === null
+                  ? 'bg-slate-100 text-slate-900'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <GitPullRequest className="w-4 h-4 text-slate-500" />
+                <span>Change Requests</span>
+              </span>
+              <span
+                className={`font-mono text-xs tabular-nums ${
+                  pendingCrCount > 0 ? 'text-amber-700 font-semibold' : 'text-slate-500'
+                }`}
+              >
+                {pendingCrCount}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSection('audit');
+                setSelectedDeviceId(null);
+              }}
+              className={`w-full flex items-center justify-between px-3 py-2 text-sm font-medium rounded-md transition-colors cursor-pointer ${
+                section === 'audit' && selectedDeviceId === null
+                  ? 'bg-slate-100 text-slate-900'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <History className="w-4 h-4 text-slate-500" />
+                <span>Audit Log</span>
               </span>
             </button>
 
@@ -385,6 +487,9 @@ export default function App() {
             [
               ['inventory', 'Inventory'],
               ['backups', 'Backups'],
+              ['drift', `Drift (${driftedCount})`],
+              ['changes', `Changes (${pendingCrCount})`],
+              ['audit', 'Audit'],
               ['alerts', `Alerts (${openAlertsCount})`],
               ['python', 'Python Stack'],
               ['settings', 'Settings'],
@@ -434,6 +539,26 @@ export default function App() {
                 loadWorkspaceData();
               }}
               onRefreshFleet={loadWorkspaceData}
+              onRemediateRequested={(payload) => {
+                setCrModalInitial({
+                  title: `Remediate ${payload.hostname} to Golden (${payload.goldenConfigName})`,
+                  reason: `Drift remediation for ${payload.hostname} against ${payload.goldenConfigName}`,
+                  requestType: 'remediate_golden',
+                  targetDeviceIds: [payload.deviceId],
+                  configText: payload.goldenConfigText,
+                });
+                setCrModalOpen(true);
+              }}
+              onRestoreRequested={(payload) => {
+                setCrModalInitial({
+                  title: `Restore ${payload.hostname} to snapshot v${payload.versionNumber}`,
+                  reason: `Restore verified configuration snapshot v${payload.versionNumber}`,
+                  requestType: 'restore_backup',
+                  targetDeviceIds: [payload.deviceId],
+                  configText: payload.configText,
+                });
+                setCrModalOpen(true);
+              }}
             />
           ) : section === 'inventory' ? (
             <div className="space-y-6">
@@ -581,6 +706,7 @@ export default function App() {
                           <th className="py-3 px-5">IP Address</th>
                           <th className="py-3 px-5">Platform</th>
                           <th className="py-3 px-5">Status</th>
+                          <th className="py-3 px-5">Drift Status</th>
                           <th className="py-3 px-5 text-right">CPU</th>
                           <th className="py-3 px-5 text-right">Memory</th>
                           <th className="py-3 px-5">Uptime</th>
@@ -621,6 +747,17 @@ export default function App() {
                               </td>
                               <td className={`py-3 px-5 text-xs font-semibold capitalize ${statusColor}`}>
                                 {dev.status}
+                              </td>
+                              <td
+                                className={`py-3 px-5 font-mono text-xs font-semibold whitespace-nowrap ${
+                                  dev.drift_status === 'IN SYNC'
+                                    ? 'text-green-700'
+                                    : dev.drift_status === 'DRIFTED'
+                                      ? 'text-red-700'
+                                      : 'text-slate-500'
+                                }`}
+                              >
+                                {dev.drift_status}
                               </td>
                               <td
                                 className={`py-3 px-5 text-right font-mono text-xs tabular-nums ${
@@ -676,6 +813,33 @@ export default function App() {
                 setSelectedDeviceId(id);
               }}
             />
+          ) : section === 'drift' ? (
+            <GoldenConfigsView
+              token={token}
+              role={user.role}
+              devices={devices}
+              onInspectDrift={(id) => {
+                setDetailInitialTab('drift');
+                setSelectedDeviceId(id);
+              }}
+              onRefreshFleet={loadWorkspaceData}
+            />
+          ) : section === 'changes' ? (
+            <ChangeRequestsView
+              token={token}
+              currentUser={user}
+              refreshTrigger={crRefreshTick}
+              onOpenNewRequest={() => {
+                setCrModalInitial(null);
+                setCrModalOpen(true);
+              }}
+              onRefreshFleet={() => {
+                setCrRefreshTick((n) => n + 1);
+                loadWorkspaceData();
+              }}
+            />
+          ) : section === 'audit' ? (
+            <AuditLogView token={token} />
           ) : section === 'alerts' ? (
             <AlertsView
               token={token}
@@ -713,6 +877,26 @@ export default function App() {
           onSaved={() => {
             setDeviceModalOpen(false);
             setEditingDevice(null);
+            loadWorkspaceData();
+          }}
+        />
+      )}
+
+      {crModalOpen && (
+        <ChangeRequestModal
+          token={token}
+          devices={devices}
+          initial={crModalInitial}
+          onClose={() => {
+            setCrModalOpen(false);
+            setCrModalInitial(null);
+          }}
+          onCreated={() => {
+            setCrModalOpen(false);
+            setCrModalInitial(null);
+            setSelectedDeviceId(null);
+            setSection('changes');
+            setCrRefreshTick((n) => n + 1);
             loadWorkspaceData();
           }}
         />

@@ -9,6 +9,7 @@ import {
 } from '../collectors/deviceCollector.ts';
 import {decryptSecret} from './cryptoVault.ts';
 import {computeConfigHash} from './diffService.ts';
+import {evaluateAndRecordDrift} from './driftService.ts';
 
 export interface PollDeviceOptions {
   triggerType?: 'scheduled' | 'manual';
@@ -25,6 +26,7 @@ export interface PollDeviceResult {
   cpuPct: number;
   memoryPct: number;
   backupCreated: boolean;
+  driftStatus: 'IN SYNC' | 'DRIFTED' | 'NO GOLDEN SET';
   alertsTriggered: number;
   errorMessage: string | null;
 }
@@ -58,7 +60,7 @@ function getSystemThresholds(db: Database.Database): {
 function upsertOpenAlert(
   db: Database.Database,
   deviceId: number,
-  metricType: 'cpu' | 'memory' | 'interface_down' | 'poll_timeout',
+  metricType: 'cpu' | 'memory' | 'interface_down' | 'poll_timeout' | 'config_drift',
   severity: 'warning' | 'critical',
   message: string,
   metricValue: number | null,
@@ -244,35 +246,59 @@ export async function pollSingleDevice(
   }
 
   let backupCreated = false;
+  let driftStatus: 'IN SYNC' | 'DRIFTED' | 'NO GOLDEN SET' = 'NO GOLDEN SET';
+  const currentDevRow = db
+    .prepare('SELECT drift_status FROM devices WHERE id = ?')
+    .get(row.id) as {drift_status: 'IN SYNC' | 'DRIFTED' | 'NO GOLDEN SET'} | undefined;
+  if (currentDevRow) {
+    driftStatus = currentDevRow.drift_status;
+  }
+
   if (collected.reachability === 'ok' && collected.runningConfig) {
     const sha256 = computeConfigHash(collected.runningConfig);
     const latestBackup = db
       .prepare(
-        'SELECT version_number, sha256_hash FROM config_backups WHERE device_id = ? ORDER BY version_number DESC LIMIT 1',
+        'SELECT id, version_number, sha256_hash FROM config_backups WHERE device_id = ? ORDER BY version_number DESC LIMIT 1',
       )
-      .get(row.id) as {version_number: number; sha256_hash: string} | undefined;
+      .get(row.id) as {id: number; version_number: number; sha256_hash: string} | undefined;
 
     const changedFromPrev = !latestBackup || latestBackup.sha256_hash !== sha256;
     const shouldInsert = changedFromPrev || Boolean(options.captureBackup);
+    let activeBackupId = latestBackup?.id ?? null;
 
     if (shouldInsert) {
       const nextVersion = (latestBackup?.version_number || 0) + 1;
-      db.prepare(
-        `INSERT INTO config_backups (
-          device_id, version_number, config_text, sha256_hash, byte_size,
-          trigger_type, changed_from_prev, captured_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        row.id,
-        nextVersion,
-        collected.runningConfig,
-        sha256,
-        Buffer.byteLength(collected.runningConfig, 'utf8'),
-        triggerType,
-        changedFromPrev ? 1 : 0,
-        nowIso,
-      );
+      const insertRes = db
+        .prepare(
+          `INSERT INTO config_backups (
+            device_id, version_number, config_text, sha256_hash, byte_size,
+            trigger_type, changed_from_prev, captured_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          row.id,
+          nextVersion,
+          collected.runningConfig,
+          sha256,
+          Buffer.byteLength(collected.runningConfig, 'utf8'),
+          triggerType,
+          changedFromPrev ? 1 : 0,
+          nowIso,
+        );
+      activeBackupId = Number(insertRes.lastInsertRowid);
       backupCreated = true;
+    }
+
+    const driftOutcome = evaluateAndRecordDrift(
+      db,
+      row.id,
+      activeBackupId,
+      collected.runningConfig,
+      nowIso,
+    );
+    driftStatus = driftOutcome.status;
+    if (driftOutcome.alertCreated) {
+      alertsTriggered += 1;
     }
   }
 
@@ -290,6 +316,7 @@ export async function pollSingleDevice(
     cpuPct: collected.cpuPct,
     memoryPct: collected.memoryPct,
     backupCreated,
+    driftStatus,
     alertsTriggered,
     errorMessage: collected.errorMessage,
   };
