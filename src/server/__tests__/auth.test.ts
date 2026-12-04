@@ -49,7 +49,11 @@ describe('Auth Bootstrap & Setup', () => {
         initialized: boolean;
         requiresBootstrapPass: boolean;
       };
-      expect(statusJson).toEqual({initialized: false, requiresBootstrapPass: false});
+      expect(statusJson).toEqual({
+        initialized: false,
+        requiresBootstrapPass: false,
+        bootstrapEnvVar: null,
+      });
 
       const first = await postJson(baseUrl, '/api/auth/bootstrap', {
         username: 'noc-lead',
@@ -86,7 +90,11 @@ describe('Auth Bootstrap & Setup', () => {
         initialized: boolean;
         requiresBootstrapPass: boolean;
       };
-      expect(statusJson).toEqual({initialized: false, requiresBootstrapPass: true});
+      expect(statusJson).toEqual({
+        initialized: false,
+        requiresBootstrapPass: true,
+        bootstrapEnvVar: 'ADMIN_BOOTSTRAP_PASS',
+      });
 
       const badRes = await postJson(baseUrl, '/api/auth/bootstrap', {
         username: 'noc-lead',

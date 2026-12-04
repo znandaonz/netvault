@@ -135,7 +135,7 @@ export function AlertsView({
                       </div>
                     </td>
                     <td className="py-3 px-5 font-mono text-xs text-slate-700">
-                      {alert.metric_type}
+                      {alert.metric_type === 'config_drift' ? 'config_drift' : alert.metric_type}
                     </td>
                     <td
                       className={`py-3 px-5 text-xs font-semibold capitalize ${

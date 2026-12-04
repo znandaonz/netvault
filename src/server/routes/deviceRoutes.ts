@@ -77,7 +77,9 @@ export function createDeviceRouter(db: Database.Database): Router {
         `SELECT
           d.id, d.hostname, d.ip_address, d.vendor, d.site, d.model,
           d.ssh_port, d.snmp_port, d.polling_enabled, d.collector_mode,
-          d.simulation_profile, d.status, d.last_polled_at, d.created_at,
+          d.simulation_profile, d.status, d.golden_config_id, d.drift_status,
+          (SELECT name FROM golden_configs g WHERE g.id = d.golden_config_id) as golden_config_name,
+          d.last_polled_at, d.created_at,
           (SELECT cpu_pct FROM telemetry_samples t WHERE t.device_id = d.id ORDER BY t.polled_at DESC, t.id DESC LIMIT 1) as cpu_pct,
           (SELECT memory_pct FROM telemetry_samples t WHERE t.device_id = d.id ORDER BY t.polled_at DESC, t.id DESC LIMIT 1) as memory_pct,
           (SELECT uptime_seconds FROM telemetry_samples t WHERE t.device_id = d.id ORDER BY t.polled_at DESC, t.id DESC LIMIT 1) as uptime_seconds,
@@ -179,7 +181,10 @@ export function createDeviceRouter(db: Database.Database): Router {
     const device = db
       .prepare(
         `SELECT id, hostname, ip_address, vendor, site, model, ssh_port, snmp_port,
-                polling_enabled, collector_mode, simulation_profile, status, last_polled_at, created_at,
+                polling_enabled, collector_mode, simulation_profile, status,
+                golden_config_id, drift_status,
+                (SELECT name FROM golden_configs g WHERE g.id = devices.golden_config_id) as golden_config_name,
+                last_polled_at, created_at,
                 (username_enc != '') as has_username,
                 (password_enc != '') as has_password,
                 (enable_secret_enc != '') as has_enable_secret,

@@ -6,7 +6,9 @@ import {serverConfig} from './src/server/config.ts';
 import {createDatabase, seedSampleFleet} from './src/server/db/database.ts';
 import {createAlertRouter} from './src/server/routes/alertRoutes.ts';
 import {createAuthRouter} from './src/server/routes/authRoutes.ts';
+import {createChangeRequestRouter} from './src/server/routes/changeRequestRoutes.ts';
 import {createDeviceRouter} from './src/server/routes/deviceRoutes.ts';
+import {createGoldenRouter} from './src/server/routes/goldenRoutes.ts';
 import {createPythonBlueprintRouter} from './src/server/routes/pythonBlueprintRoutes.ts';
 import {startPollingScheduler} from './src/server/services/pollingService.ts';
 
@@ -77,6 +79,8 @@ async function bootstrapServer() {
 
   app.use('/api', createAuthRouter(db));
   app.use('/api', createDeviceRouter(db));
+  app.use('/api', createGoldenRouter(db));
+  app.use('/api', createChangeRequestRouter(db));
   app.use('/api', createAlertRouter(db));
   app.use('/api', createPythonBlueprintRouter());
 

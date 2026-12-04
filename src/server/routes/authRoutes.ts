@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import {Router} from 'express';
 import type Database from 'better-sqlite3';
 import {z} from 'zod';
-import {serverConfig} from '../config.ts';
+import {resolveBootstrapPassConfig} from '../config.ts';
 import {
   requireAdmin,
   requireAuth,
@@ -63,16 +63,12 @@ export function createAuthRouter(db: Database.Database): Router {
     const adminRow = db
       .prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin'")
       .get() as {count: number};
-    const configuredPass = (
-      process.env.ADMIN_BOOTSTRAP_PASS ||
-      process.env.ADMIN_BOOTSTRAP_PASSWORD ||
-      serverConfig.adminBootstrapPass ||
-      ''
-    ).trim();
+    const bootstrapCfg = resolveBootstrapPassConfig();
 
     res.json({
       initialized: adminRow.count > 0,
-      requiresBootstrapPass: Boolean(configuredPass),
+      requiresBootstrapPass: Boolean(bootstrapCfg.passcode),
+      bootstrapEnvVar: bootstrapCfg.envVarName,
     });
   });
 
@@ -94,12 +90,8 @@ export function createAuthRouter(db: Database.Database): Router {
       return;
     }
 
-    const expectedBootstrapPass = (
-      process.env.ADMIN_BOOTSTRAP_PASS ||
-      process.env.ADMIN_BOOTSTRAP_PASSWORD ||
-      serverConfig.adminBootstrapPass ||
-      ''
-    ).trim();
+    const bootstrapCfg = resolveBootstrapPassConfig();
+    const expectedBootstrapPass = bootstrapCfg.passcode;
 
     if (expectedBootstrapPass) {
       const provided = (
@@ -111,9 +103,9 @@ export function createAuthRouter(db: Database.Database): Router {
       ).trim();
 
       if (!provided || !constantTimeMatch(provided, expectedBootstrapPass)) {
+        const envName = bootstrapCfg.envVarName || 'ADMIN_BOOTSTRAP_PASS';
         res.status(401).json({
-          error:
-            'Invalid or missing setup passcode. Provide the ADMIN_BOOTSTRAP_PASS configured on the server.',
+          error: `Invalid or missing setup passcode. Enter the ${envName} value configured in server Secrets (or unset ${envName} on the server to allow open first-run setup).`,
         });
         return;
       }

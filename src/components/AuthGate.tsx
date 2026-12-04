@@ -6,14 +6,17 @@ import type {AuthUser} from '../types/noc.ts';
 interface AuthGateProps {
   initialized: boolean;
   requiresBootstrapPass: boolean;
+  bootstrapEnvVar?: 'ADMIN_BOOTSTRAP_PASS' | 'ADMIN_BOOTSTRAP_PASSWORD' | null;
   onAuthenticated: (token: string, user: AuthUser) => void;
 }
 
 export function AuthGate({
   initialized,
   requiresBootstrapPass,
+  bootstrapEnvVar,
   onAuthenticated,
 }: AuthGateProps) {
+  const envVarLabel = bootstrapEnvVar || 'ADMIN_BOOTSTRAP_PASS';
   const isSetupMode = !initialized;
 
   const [username, setUsername] = useState('noc-admin');
@@ -37,7 +40,7 @@ export function AuthGate({
       return;
     }
     if (requiresBootstrapPass && !bootstrapPass.trim()) {
-      setError('Setup passcode (ADMIN_BOOTSTRAP_PASS) is required by the server.');
+      setError(`Setup passcode (${envVarLabel}) is required by the server.`);
       return;
     }
 
@@ -121,7 +124,7 @@ export function AuthGate({
               {requiresBootstrapPass && (
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                    Server Setup Passcode (ADMIN_BOOTSTRAP_PASS)
+                    Server Setup Passcode ({envVarLabel})
                   </label>
                   <input
                     type="password"
@@ -129,8 +132,11 @@ export function AuthGate({
                     value={bootstrapPass}
                     onChange={(e) => setBootstrapPass(e.target.value)}
                     className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                    placeholder="Enter server bootstrap passcode"
+                    placeholder={`Enter ${envVarLabel} value`}
                   />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Server secret <code className="font-mono">{envVarLabel}</code> is active in the environment/Secrets panel. Remove it on the server to disable passcode gating.
+                  </p>
                 </div>
               )}
 

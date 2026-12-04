@@ -47,6 +47,7 @@ function statusTextColor(status: ChangeRequestStatus): string {
     case 'REJECTED':
       return 'text-red-700';
     case 'ROLLED_BACK':
+    default:
       return 'text-slate-700';
   }
 }

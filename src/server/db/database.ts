@@ -8,6 +8,7 @@ import {computeConfigHash} from '../services/diffService.ts';
 export type UserRole = 'admin' | 'read-only';
 export type DeviceVendor = 'cisco_ios' | 'cisco_nxos' | 'arista_eos' | 'juniper_junos';
 export type CollectorMode = 'simulated' | 'live';
+export type DriftStatus = 'IN SYNC' | 'DRIFTED' | 'NO GOLDEN SET';
 export type SimulationProfile =
   | 'normal'
   | 'high_cpu'
@@ -97,7 +98,7 @@ export function createDatabase(dbPath: string = serverConfig.dbPath): Database.D
     CREATE TABLE IF NOT EXISTS alerts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-      metric_type TEXT NOT NULL CHECK (metric_type IN ('cpu', 'memory', 'interface_down', 'poll_timeout')),
+      metric_type TEXT NOT NULL CHECK (metric_type IN ('cpu', 'memory', 'interface_down', 'poll_timeout', 'config_drift')),
       severity TEXT NOT NULL CHECK (severity IN ('warning', 'critical')),
       message TEXT NOT NULL,
       metric_value REAL,
@@ -112,8 +113,167 @@ export function createDatabase(dbPath: string = serverConfig.dbPath): Database.D
       ON alerts(status, created_at DESC);
   `);
 
+  runMigrations(db);
   seedDefaults(db);
   return db;
+}
+
+function runMigrations(db: Database.Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  const hasMigration = (id: string): boolean => {
+    const row = db.prepare('SELECT 1 FROM schema_migrations WHERE id = ?').get(id);
+    return Boolean(row);
+  };
+
+  if (!hasMigration('001_golden_and_drift')) {
+    const tx = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS golden_configs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          scope_type TEXT NOT NULL CHECK (scope_type IN ('device', 'group')),
+          device_id INTEGER REFERENCES devices(id) ON DELETE CASCADE,
+          group_key TEXT,
+          source_backup_id INTEGER REFERENCES config_backups(id) ON DELETE SET NULL,
+          config_text TEXT NOT NULL,
+          sha256_hash TEXT NOT NULL,
+          ignore_patterns_json TEXT NOT NULL DEFAULT '[]',
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS drift_results (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+          golden_config_id INTEGER REFERENCES golden_configs(id) ON DELETE SET NULL,
+          backup_id INTEGER REFERENCES config_backups(id) ON DELETE SET NULL,
+          status TEXT NOT NULL CHECK (status IN ('IN SYNC', 'DRIFTED', 'NO GOLDEN SET')),
+          added_count INTEGER NOT NULL DEFAULT 0,
+          removed_count INTEGER NOT NULL DEFAULT 0,
+          ignored_lines_count INTEGER NOT NULL DEFAULT 0,
+          diff_json TEXT NOT NULL DEFAULT '[]',
+          checked_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_drift_device_time
+          ON drift_results(device_id, checked_at DESC, id DESC);
+      `);
+
+      const deviceCols = db.prepare('PRAGMA table_info(devices)').all() as Array<{name: string}>;
+      const colNames = new Set(deviceCols.map((c) => c.name));
+      if (!colNames.has('golden_config_id')) {
+        db.exec(
+          'ALTER TABLE devices ADD COLUMN golden_config_id INTEGER REFERENCES golden_configs(id) ON DELETE SET NULL',
+        );
+      }
+      if (!colNames.has('drift_status')) {
+        db.exec(
+          "ALTER TABLE devices ADD COLUMN drift_status TEXT NOT NULL DEFAULT 'NO GOLDEN SET' CHECK (drift_status IN ('IN SYNC', 'DRIFTED', 'NO GOLDEN SET'))",
+        );
+      }
+
+      const alertsMeta = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='alerts'")
+        .get() as {sql?: string} | undefined;
+
+      if (alertsMeta?.sql && !alertsMeta.sql.includes('config_drift')) {
+        db.exec(`
+          CREATE TABLE alerts_migrated (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+            metric_type TEXT NOT NULL CHECK (metric_type IN ('cpu', 'memory', 'interface_down', 'poll_timeout', 'config_drift')),
+            severity TEXT NOT NULL CHECK (severity IN ('warning', 'critical')),
+            message TEXT NOT NULL,
+            metric_value REAL,
+            threshold_value REAL,
+            status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'acknowledged')),
+            acknowledged_by TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            acknowledged_at TEXT
+          );
+          INSERT INTO alerts_migrated (id, device_id, metric_type, severity, message, metric_value, threshold_value, status, acknowledged_by, created_at, acknowledged_at)
+          SELECT id, device_id, metric_type, severity, message, metric_value, threshold_value, status, acknowledged_by, created_at, acknowledged_at FROM alerts;
+          DROP TABLE alerts;
+          ALTER TABLE alerts_migrated RENAME TO alerts;
+          CREATE INDEX IF NOT EXISTS idx_alerts_status_time ON alerts(status, created_at DESC);
+        `);
+      }
+
+      db.prepare('INSERT INTO schema_migrations (id) VALUES (?)').run('001_golden_and_drift');
+    });
+    tx();
+  }
+
+  if (!hasMigration('002_change_requests_and_audit')) {
+    const tx = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS change_requests (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          title TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          request_type TEXT NOT NULL CHECK (request_type IN ('remediate_golden', 'push_config', 'restore_backup')),
+          target_device_ids_json TEXT NOT NULL,
+          config_text TEXT NOT NULL,
+          diff_preview_json TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED', 'EXECUTING', 'SUCCESS', 'FAILED', 'ROLLED_BACK')),
+          is_emergency INTEGER NOT NULL DEFAULT 0,
+          requested_by_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          requested_by TEXT NOT NULL,
+          approved_by_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          approved_by TEXT,
+          rejected_by TEXT,
+          rejection_reason TEXT,
+          execution_log TEXT,
+          requested_at TEXT NOT NULL DEFAULT (datetime('now')),
+          decided_at TEXT,
+          executed_at TEXT,
+          completed_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_cr_status_time
+          ON change_requests(status, requested_at DESC);
+
+        CREATE TABLE IF NOT EXISTS audit_log (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          actor_username TEXT NOT NULL,
+          actor_role TEXT NOT NULL,
+          action TEXT NOT NULL,
+          entity_type TEXT NOT NULL,
+          entity_id INTEGER,
+          is_emergency INTEGER NOT NULL DEFAULT 0,
+          details_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_audit_created
+          ON audit_log(created_at DESC, id DESC);
+      `);
+      db.prepare('INSERT INTO schema_migrations (id) VALUES (?)').run('002_change_requests_and_audit');
+    });
+    tx();
+  }
+
+  if (!hasMigration('003_cr_pre_change_backups')) {
+    const tx = db.transaction(() => {
+      const cols = db.prepare('PRAGMA table_info(change_requests)').all() as Array<{name: string}>;
+      const colNames = new Set(cols.map((c) => c.name));
+      if (!colNames.has('pre_change_backups_json')) {
+        db.exec(
+          "ALTER TABLE change_requests ADD COLUMN pre_change_backups_json TEXT NOT NULL DEFAULT '[]'",
+        );
+      }
+      db.prepare('INSERT INTO schema_migrations (id) VALUES (?)').run('003_cr_pre_change_backups');
+    });
+    tx();
+  }
 }
 
 function seedDefaults(db: Database.Database): void {
@@ -124,6 +284,10 @@ function seedDefaults(db: Database.Database): void {
   upsertSetting.run('poll_interval_seconds', String(serverConfig.pollIntervalSeconds));
   upsertSetting.run('cpu_alert_threshold', String(serverConfig.cpuAlertThreshold));
   upsertSetting.run('memory_alert_threshold', String(serverConfig.memoryAlertThreshold));
+  upsertSetting.run(
+    'drift_ignore_regexes',
+    JSON.stringify(['^\\s*!?\\s*ntp clock-period\\s+', '^\\s*!?\\s*version\\s+\\d+\\.\\d+']),
+  );
 }
 
 export function seedSampleFleet(db: Database.Database): void {
@@ -337,6 +501,73 @@ export function seedSampleFleet(db: Database.Database): void {
         0,
         1,
         new Date(now - 420_000).toISOString(),
+      );
+    }
+
+    if (dev.hostname === 'core-sw-01.nyc') {
+      const b2Row = db
+        .prepare('SELECT id FROM config_backups WHERE device_id = ? AND version_number = 2')
+        .get(deviceId) as {id: number} | undefined;
+      const gRes = db
+        .prepare(
+          `INSERT INTO golden_configs (
+            name, scope_type, device_id, source_backup_id, config_text, sha256_hash, created_by
+          ) VALUES (?, 'device', ?, ?, ?, ?, 'system-seed')`,
+        )
+        .run(
+          'NYC Core Baseline v2',
+          deviceId,
+          b2Row?.id ?? null,
+          v2Config,
+          computeConfigHash(v2Config),
+        );
+      const goldenId = Number(gRes.lastInsertRowid);
+      db.prepare("UPDATE devices SET golden_config_id = ?, drift_status = 'IN SYNC' WHERE id = ?").run(
+        goldenId,
+        deviceId,
+      );
+      db.prepare(
+        `INSERT INTO drift_results (
+          device_id, golden_config_id, backup_id, status, added_count, removed_count, ignored_lines_count, diff_json, checked_at
+        ) VALUES (?, ?, ?, 'IN SYNC', 0, 0, 1, '[]', ?)`,
+      ).run(deviceId, goldenId, b2Row?.id ?? null, new Date(now - 60_000).toISOString());
+    } else if (dev.hostname === 'spine-sw-03.fra') {
+      const b1Row = db
+        .prepare('SELECT id FROM config_backups WHERE device_id = ? AND version_number = 1')
+        .get(deviceId) as {id: number} | undefined;
+      const b2Row = db
+        .prepare('SELECT id FROM config_backups WHERE device_id = ? AND version_number = 2')
+        .get(deviceId) as {id: number} | undefined;
+      const gRes = db
+        .prepare(
+          `INSERT INTO golden_configs (
+            name, scope_type, device_id, source_backup_id, config_text, sha256_hash, created_by
+          ) VALUES (?, 'device', ?, ?, ?, ?, 'system-seed')`,
+        )
+        .run(
+          'FRA Spine Golden v1',
+          deviceId,
+          b1Row?.id ?? null,
+          v1Config,
+          computeConfigHash(v1Config),
+        );
+      const goldenId = Number(gRes.lastInsertRowid);
+      db.prepare(
+        "UPDATE devices SET golden_config_id = ?, drift_status = 'DRIFTED', simulation_profile = 'config_drift' WHERE id = ?",
+      ).run(goldenId, deviceId);
+      db.prepare(
+        `INSERT INTO drift_results (
+          device_id, golden_config_id, backup_id, status, added_count, removed_count, ignored_lines_count, diff_json, checked_at
+        ) VALUES (?, ?, ?, 'DRIFTED', 2, 2, 1, '[]', ?)`,
+      ).run(deviceId, goldenId, b2Row?.id ?? null, new Date(now - 60_000).toISOString());
+      insertAlert.run(
+        deviceId,
+        'config_drift',
+        'warning',
+        `Configuration drift detected against golden baseline "FRA Spine Golden v1" (+2 / -2 lines)`,
+        4,
+        0,
+        new Date(now - 60_000).toISOString(),
       );
     }
   }
